@@ -106,7 +106,6 @@ function layerProjectionRuntime() {
 function queryLayer(input: {
   readonly diffCheckpoints?: CheckpointStore.CheckpointStore["Service"]["diffCheckpoints"];
   readonly hasCheckpointRef?: CheckpointStore.CheckpointStore["Service"]["hasCheckpointRef"];
-  readonly authoredPaths?: ReadonlySet<string>;
 }) {
   const baseLayer = layerProjectionRuntime();
   return Layer.merge(
@@ -120,7 +119,7 @@ function queryLayer(input: {
             ...(input.hasCheckpointRef === undefined
               ? {}
               : { hasCheckpointRef: input.hasCheckpointRef }),
-            listAuthoredPaths: () => Effect.succeed(input.authoredPaths ?? null),
+            listAuthoredPaths: () => Effect.succeed(null),
           }),
         ),
       ),
