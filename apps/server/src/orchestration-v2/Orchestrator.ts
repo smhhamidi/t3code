@@ -4940,9 +4940,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             ],
       ...(command.linkOrigin === undefined ? {} : { linkOrigin: command.linkOrigin }),
       // Only stamped work names a remote parent, so a client cannot claim one.
-      ...(command.linkOrigin === undefined || command.delegatedFrom === undefined
-        ? {}
-        : { delegatedFrom: command.delegatedFrom }),
+      ...(command.linkOrigin !== undefined && command.delegatedFrom !== undefined
+        ? { delegatedFrom: command.delegatedFrom }
+        : command.launchedFrom === undefined
+          ? {}
+          : { launchedFrom: command.launchedFrom }),
       ...(command.workflowRun === undefined ? {} : { workflowRun: command.workflowRun }),
       lineage: {
         parentThreadId: null,
@@ -13887,6 +13889,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                       ]),
                     ),
                   },
+                  ...(command.answeredBy === undefined ? {} : { answeredBy: command.answeredBy }),
                 }
               : {}),
             status: resolvedNodeStatus,
@@ -15727,6 +15730,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         updatedAt: now,
         type: "run_interrupt_request",
         message: command.reason ?? RUN_STOPPED_BY_USER_REASON,
+        ...(command.stoppedBy === undefined ? {} : { stoppedBy: command.stoppedBy }),
       },
     });
   });
@@ -16407,6 +16411,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       updatedAt: now,
       type: "run_interrupt_request",
       message: command.reason ?? RUN_STOPPED_BY_USER_REASON,
+      ...(command.stoppedBy === undefined ? {} : { stoppedBy: command.stoppedBy }),
     };
 
     const otherProviderInterrupts: Array<PendingOrchestrationEffectV2> = [];
@@ -16927,6 +16932,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         });
       }
       if (targetRunId === undefined) return undefined;
+      const stoppedBy =
+        command.type !== "message.dispatch"
+          ? undefined
+          : (command.linkedSender ??
+            (command.senderThreadId === undefined
+              ? undefined
+              : { threadId: command.senderThreadId }));
       const interruptEvents = yield* Ref.make<Array<OrchestrationV2DomainEvent>>([]);
       const interruptEffects = yield* Ref.make<Array<PendingOrchestrationEffectV2>>([]);
       const interrupted = yield* Effect.exit(
@@ -16937,6 +16949,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             threadId: command.threadId,
             runId: targetRunId,
             reason: input.reason,
+            ...(stoppedBy === undefined ? {} : { stoppedBy }),
           },
           interruptEvents,
           interruptEffects,
@@ -17016,6 +17029,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             runId: target.id,
             holdQueue: true,
             ...(command.reason === undefined ? {} : { reason: command.reason }),
+            ...(command.stoppedBy === undefined ? {} : { stoppedBy: command.stoppedBy }),
           },
           interruptEvents,
           interruptEffects,
@@ -20007,6 +20021,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           source: { kind: "system" },
           outcome: "unknown",
           summary: "Steer delivery not confirmed",
+          threads: [{ threadId }],
         },
         attachments: [],
         dispatchMode: { type: "queue_after_active" },
