@@ -186,6 +186,8 @@ const ACP_DEFERRED_FINALIZE_DEBOUNCE: Duration.Input = "3000 millis";
 const ACP_OPEN_REPLY_QUIET_LIMIT: Duration.Input = "2 minutes";
 // An agent shutting down can answer its prompt `cancelled` just before its process exits.
 const ACP_UNREQUESTED_CANCEL_EXIT_GRACE: Duration.Input = "3 seconds";
+// Brief window for a between-turns request to find its next turn before cancelling cleanly.
+const ACP_REQUEST_TURN_ATTACH_TIMEOUT: Duration.Input = "10 seconds";
 const ACP_BUSY_PROMPT_RETRY_INTERVAL: Duration.Input = "1 second";
 // Agents such as omp advertise a loaded session's commands shortly after answering session/load.
 const ACP_LOADED_COMMANDS_WAIT: Duration.Input = "2 seconds";
@@ -8187,26 +8189,40 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
         });
 
         const awaitRequestTurn = Effect.fnUntraced(function* (generation: number) {
-          if (
-            !followsAgentWorkState &&
-            !(postSettleContinuationEnabled && flavor.wakeOnDetachedRequest)
-          )
-            return true;
+          const needsWorkStateGate =
+            followsAgentWorkState ||
+            (postSettleContinuationEnabled && flavor.wakeOnDetachedRequest);
           while (true) {
             const waiting = yield* runRuntimeCallbackAtGeneration(
               generation,
               Effect.gen(function* () {
-                if (yield* Ref.get(stoppedRunQuarantine)) return false;
-                if ((yield* Ref.get(activeTurn)) !== null) return null;
-                const sessionId = yield* Ref.get(activeSessionId);
-                if (sessionId !== null) yield* offerContinuationRun(sessionId);
-                return turnAttached;
+                if (yield* Ref.get(stoppedRunQuarantine)) return { _tag: "abort" as const };
+                if ((yield* Ref.get(activeTurn)) !== null) return { _tag: "ready" as const };
+                if (needsWorkStateGate) {
+                  const sessionId = yield* Ref.get(activeSessionId);
+                  if (sessionId !== null) yield* offerContinuationRun(sessionId);
+                }
+                return { _tag: "wait" as const, deferred: turnAttached };
               }),
             );
             if (Option.isNone(waiting)) return yield* Effect.never;
-            if (waiting.value === false) return false;
-            if (waiting.value === null) return true;
-            if (!(yield* Deferred.await(waiting.value))) return false;
+            if (waiting.value._tag === "abort") return false;
+            if (waiting.value._tag === "ready") return true;
+            const attached = yield* Deferred.await(waiting.value.deferred).pipe(
+              Effect.map((value) => (value ? ("attached" as const) : ("cancelled" as const))),
+              Effect.timeoutOrElse({
+                duration: ACP_REQUEST_TURN_ATTACH_TIMEOUT,
+                orElse: () => Effect.succeed("timeout" as const),
+              }),
+            );
+            if (attached === "attached") continue;
+            if (attached === "cancelled") return false;
+            const live = yield* runRuntimeCallbackAtGeneration(
+              generation,
+              Effect.map(Ref.get(activeTurn), (turn) => turn !== null),
+            );
+            if (Option.isNone(live)) return yield* Effect.never;
+            return live.value;
           }
         });
 
@@ -8897,17 +8913,6 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
           yield* rearmDeferredFinalize(context);
         });
 
-        const activeContext = Effect.gen(function* () {
-          const context = yield* Ref.get(activeTurn);
-          if (context === null) {
-            return yield* new EffectAcpErrors.AcpTransportError({
-              detail: "ACP agent requested input without an active turn",
-              cause: "No active ACP turn",
-            });
-          }
-          return context;
-        });
-
         const beginApprovalRequest = Effect.fnUntraced(function* (
           context: ActiveAcpTurn,
           params: EffectAcpSchema.RequestPermissionRequest,
@@ -9044,7 +9049,8 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
           generation: number,
           transportRequestId: string,
         ) {
-          const context = yield* activeContext;
+          const context = yield* Ref.get(activeTurn);
+          if (context === null) return { _tag: "no-active-turn" as const };
           const request = yield* makeRequest(context);
           yield* closeTextStreams(context);
           const requestId = yield* idAllocator.allocate.runtimeRequest({
@@ -9157,6 +9163,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
             turnItem,
           });
           return {
+            _tag: "user-input" as const,
             answers,
             context,
             nativeResponseAcknowledgement,
@@ -9180,6 +9187,12 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
             ).pipe(
               Effect.flatMap((pending) => {
                 if (Option.isNone(pending)) return Effect.never;
+                if (pending.value._tag === "no-active-turn") {
+                  return Effect.succeed({
+                    answers: null,
+                    acknowledgeNativeResponse: Effect.void,
+                  });
+                }
                 const { answers, requestId, transportRequestId } = pending.value;
                 return Deferred.await(answers).pipe(
                   Effect.flatMap((result) =>
@@ -10045,8 +10058,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                   ? trackedTurn.tools.get(params.toolCall.toolCallId)
                   : undefined;
               if (
-                (followsAgentWorkState &&
-                  dispositionFor(latestRuntimePolicy, policyRequest(arrivalTool)) === "ask") ||
+                dispositionFor(latestRuntimePolicy, policyRequest(arrivalTool)) === "ask" ||
                 (postSettleContinuationEnabled && flavor.wakeOnDetachedRequest)
               ) {
                 if (!(yield* awaitRequestTurn(handlerGeneration)))
@@ -10055,9 +10067,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
               const admitted = yield* runRuntimeCallbackAtGeneration(
                 handlerGeneration,
                 Effect.gen(function* () {
-                  const context = followsAgentWorkState
-                    ? yield* Ref.get(activeTurn)
-                    : yield* activeContext;
+                  const context = yield* Ref.get(activeTurn);
                   const disposition = dispositionFor(
                     context?.input.runtimePolicy ?? latestRuntimePolicy,
                     policyRequest(
@@ -10086,10 +10096,14 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                           : ({ outcome: { outcome: "selected", optionId } } as const),
                     };
                   }
-                  const approvalContext = yield* activeContext;
-                  if (approvalContext !== null) {
-                    yield* applySteerBoundaryPermissionRequest(approvalContext, params);
+                  const approvalContext = context ?? (yield* Ref.get(activeTurn));
+                  if (approvalContext === null) {
+                    return {
+                      _tag: "Immediate" as const,
+                      response: { outcome: { outcome: "cancelled" } } as const,
+                    };
                   }
+                  yield* applySteerBoundaryPermissionRequest(approvalContext, params);
                   return {
                     _tag: "Pending" as const,
                     pending: yield* beginApprovalRequest(
@@ -10197,9 +10211,9 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                 const mcpApprovalDisposition = yield* runRuntimeCallbackAtGeneration(
                   handlerGeneration,
                   Effect.gen(function* () {
-                    const context = yield* activeContext;
+                    const context = yield* Ref.get(activeTurn);
                     const disposition = acpMcpToolApprovalElicitationDisposition(
-                      context.input.runtimePolicy,
+                      context?.input.runtimePolicy ?? latestRuntimePolicy,
                       params,
                       transportRequestId,
                     );

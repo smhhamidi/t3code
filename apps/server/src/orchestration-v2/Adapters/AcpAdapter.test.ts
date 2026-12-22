@@ -4323,6 +4323,130 @@ describe("AcpAdapter", () => {
       }).pipe(Effect.provide(layerTest)),
   );
 
+  it.effect(
+    "approves released-turn full-access permissions without a turn context or an approval card",
+    () =>
+      Effect.gen(function* () {
+        const acp = yield* openAcpHarness({
+          runtimeMode: "full-access",
+          runtime: {
+            initializeResult: acpInit({ protocolVersion: 1, agentCapabilities: {} }),
+          },
+        });
+        const first = yield* acp.thread.startTurn("first");
+        assert.equal((yield* first.awaitTerminal()).status, "completed");
+
+        const reply = yield* acp.controller().requestPermission({
+          sessionId: SESSION_ID,
+          toolCall: { toolCallId: "after-turn-release", title: "Bash", kind: "execute" },
+          options: [
+            { optionId: "approve_once", name: "Approve once", kind: "allow_once" },
+            { optionId: "reject", name: "Reject", kind: "reject_once" },
+          ],
+        });
+
+        assert.deepEqual(reply, { outcome: { outcome: "selected", optionId: "approve_once" } });
+        assert.isEmpty(acp.harness.turnItems().filter((item) => item.type === "approval_request"));
+      }).pipe(Effect.provide(layerTest)),
+  );
+
+  it.effect(
+    "cancels released-turn form elicitations cleanly instead of failing with a handler error",
+    () =>
+      Effect.gen(function* () {
+        const acp = yield* openAcpHarness({
+          runtimeMode: "full-access",
+          runtime: {
+            initializeResult: acpInit({ protocolVersion: 1, agentCapabilities: {} }),
+          },
+        });
+        const first = yield* acp.thread.startTurn("first");
+        assert.equal((yield* first.awaitTerminal()).status, "completed");
+
+        const pending = yield* acp
+          .controller()
+          .requestElicitation({
+            sessionId: SESSION_ID,
+            mode: "form",
+            message: "Pick a color",
+            requestedSchema: {
+              type: "object",
+              properties: { color: { type: "string", enum: ["red", "blue"] } },
+              required: ["color"],
+            },
+          })
+          .pipe(Effect.forkScoped);
+
+        yield* TestClock.adjust("11 seconds");
+
+        assert.deepEqual(yield* Fiber.join(pending), { action: "cancel" });
+        assert.isEmpty(
+          acp.harness.turnItems().filter((item) => item.type === "user_input_request"),
+        );
+      }).pipe(Effect.provide(layerTest)),
+  );
+
+  it.effect(
+    "holds a between-turns form elicitation until the next turn attaches and renders its card",
+    () =>
+      Effect.gen(function* () {
+        const secondGate = yield* Deferred.make<void>();
+        let promptOrdinal = 0;
+        const acp = yield* openAcpHarness({
+          runtimeMode: "full-access",
+          runtime: {
+            initializeResult: acpInit({ protocolVersion: 1, agentCapabilities: {} }),
+            onPrompt: Effect.fn("betweenTurnsElcit.onPrompt")(function* () {
+              promptOrdinal += 1;
+              if (promptOrdinal > 1) yield* Deferred.await(secondGate);
+              return END_TURN;
+            }),
+          },
+        });
+        const first = yield* acp.thread.startTurn("first");
+        assert.equal((yield* first.awaitTerminal()).status, "completed");
+
+        const pending = yield* acp
+          .controller()
+          .requestElicitation({
+            sessionId: SESSION_ID,
+            mode: "form",
+            message: "Pick a color",
+            requestedSchema: {
+              type: "object",
+              properties: { color: { type: "string", title: "Color", enum: ["red", "blue"] } },
+              required: ["color"],
+            },
+          })
+          .pipe(Effect.forkScoped);
+
+        yield* TestClock.adjust("1 second");
+        assert.isEmpty(
+          acp.harness.turnItems().filter((item) => item.type === "user_input_request"),
+        );
+
+        const second = yield* acp.thread.startTurn("second");
+        const itemEvent = yield* acp.harness.awaitEventOf(
+          "turn_item.updated",
+          (e) => e.turnItem.type === "user_input_request",
+        );
+        if (itemEvent.turnItem.type !== "user_input_request") {
+          return yield* Effect.die("expected a user_input_request item");
+        }
+        assert.equal(itemEvent.turnItem.questions.length, 1);
+        yield* second.respond({
+          requestId: itemEvent.turnItem.requestId,
+          answers: { color: "red" },
+        });
+        assert.deepEqual(yield* Fiber.join(pending), {
+          action: "accept",
+          content: { color: "red" },
+        });
+        yield* Deferred.succeed(secondGate, undefined);
+        assert.equal((yield* second.awaitTerminal()).status, "completed");
+      }).pipe(Effect.provide(layerTest)),
+  );
+
   it.effect("retains finalized ACP prompts until every wire call settles", () =>
     Effect.gen(function* () {
       const prompts =
