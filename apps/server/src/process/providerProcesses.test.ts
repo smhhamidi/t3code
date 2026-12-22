@@ -7,7 +7,7 @@ import * as NodePath from "node:path";
 
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, expect, it } from "@effect/vitest";
-import * as AcpSessionRuntime from "@t3tools/provider-acp/server/AcpSessionRuntime";
+import * as PosixProcessTree from "@t3tools/provider-acp/server/posixProcessTree";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
@@ -42,7 +42,7 @@ const ownedProcess = Effect.gen(function* () {
   yield* Deferred.await(ready);
   const pid = child.pid;
   assert(pid !== undefined);
-  const controller = AcpSessionRuntime.makePosixProcessTreeController("linux");
+  const controller = PosixProcessTree.makePosixProcessTreeController("linux");
   const identity = controller.identity(pid);
   assert(identity !== undefined);
   const boot = NodeFS.readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim();
@@ -52,10 +52,17 @@ const ownedProcess = Effect.gen(function* () {
     pgid: 0,
     running: () => {
       const observed = controller.identity(pid);
-      return observed !== undefined && !AcpSessionRuntime.posixProcessIsZombie(observed);
+      return observed !== undefined && !PosixProcessTree.posixProcessIsZombie(observed);
     },
     stop: Effect.sync(() => child.kill("SIGKILL")).pipe(Effect.andThen(Deferred.await(exited))),
   };
+});
+
+it("does not treat a zombie as a live process", () => {
+  const identity = { pid: 1, ppid: 0, pgid: 1, startTime: "1" };
+  expect(PosixProcessTree.posixProcessIsZombie({ ...identity, state: "Z" })).toBe(true);
+  expect(PosixProcessTree.posixProcessIsZombie({ ...identity, state: "S" })).toBe(false);
+  expect(PosixProcessTree.posixProcessIsZombie(identity)).toBe(false);
 });
 
 describe.runIf(HostProcess.Platform.defaultValue() === "linux")("ProviderProcesses", () => {
@@ -157,7 +164,7 @@ describe.runIf(HostProcess.Platform.defaultValue() === "linux")("ProviderProcess
       );
       const launcherPid = yield* (yield* ProcessLauncher.ProcessLauncher).currentPid;
       expect(
-        AcpSessionRuntime.makePosixProcessTreeController("linux").identity(hosted.pid)?.ppid,
+        PosixProcessTree.makePosixProcessTreeController("linux").identity(hosted.pid)?.ppid,
       ).toBe(launcherPid);
 
       const forget = register(hosted.pid);
